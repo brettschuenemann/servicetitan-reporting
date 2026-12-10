@@ -30,8 +30,10 @@ from typing import Optional
 import anthropic
 
 
-_MODEL = "claude-sonnet-4-5"
-_MAX_TOKENS = 600
+_MODEL = "claude-sonnet-5-5"
+# Adaptive thinking (on by default for this model) counts against max_tokens,
+# so the cap needs headroom beyond the visible reply.
+_MAX_TOKENS = 2000
 
 
 INTENTS = [
@@ -153,7 +155,7 @@ def personalize_message(facts_text: str, model: Optional[str] = None) -> str:
         client = anthropic.Anthropic(api_key=api_key)
         resp = client.messages.create(
             model=model or os.environ.get("SMS_AI_MODEL") or _MODEL,
-            max_tokens=300,
+            max_tokens=1500,
             system=_PERSONALIZE_SYSTEM,
             messages=[{"role": "user", "content": facts_text}],
         )

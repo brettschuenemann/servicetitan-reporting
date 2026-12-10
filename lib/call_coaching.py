@@ -37,7 +37,7 @@ WHISPER_MODEL = "whisper-1"
 ST_RECORDING_URL = (
     "https://api.servicetitan.io/telecom/v2/tenant/{tenant}/calls/{call_id}/recording"
 )
-SCORING_MODEL = "claude-sonnet-4-5"
+SCORING_MODEL = "claude-sonnet-5-5"
 
 # Skip very short calls — usually ring-outs, accidental dials, or
 # 30-second "I'll call back" hangups. Below 30s there isn't enough
@@ -141,13 +141,16 @@ Submit your analysis via the submit_coaching tool.
 
 # ---------- tool_use schemas (force valid JSON via Anthropic structured output) ----------
 
+# strict tool mode supports only a JSON Schema subset: no minimum/maximum
+# or minItems/maxItems — those constraints live in the descriptions instead.
 _DIM_SCHEMA = {
     "type": "object",
     "properties": {
-        "score": {"type": "integer", "minimum": 1, "maximum": 10},
+        "score": {"type": "integer", "description": "Integer from 1 to 10."},
         "evidence": {"type": "string"},
     },
     "required": ["score", "evidence"],
+    "additionalProperties": False,
 }
 
 
@@ -160,23 +163,27 @@ def _coaching_tool(dim_keys: list[str], verdict_enum: list[str]) -> dict:
             "required. Scores are 1-10 integers. Evidence should be a short "
             "quote or paraphrase from the transcript."
         ),
+        # strict mode guarantees the tool input validates against the schema
+        # exactly (requires additionalProperties: false + required throughout).
+        "strict": True,
         "input_schema": {
             "type": "object",
             "properties": {
-                "overall_score": {"type": "integer", "minimum": 1, "maximum": 10},
+                "overall_score": {"type": "integer",
+                                  "description": "Integer from 1 to 10."},
                 "verdict": {"type": "string", "enum": verdict_enum},
                 "dimensions": {
                     "type": "object",
                     "properties": {k: _DIM_SCHEMA for k in dim_keys},
                     "required": dim_keys,
+                    "additionalProperties": False,
                 },
                 "key_miss": {"type": "string"},
                 "next_time": {"type": "string"},
                 "wins": {
                     "type": "array",
                     "items": {"type": "string"},
-                    "minItems": 1,
-                    "maxItems": 5,
+                    "description": "1 to 5 short strings.",
                 },
                 "coaching_summary": {"type": "string"},
             },
@@ -184,6 +191,7 @@ def _coaching_tool(dim_keys: list[str], verdict_enum: list[str]) -> dict:
                 "overall_score", "verdict", "dimensions",
                 "key_miss", "next_time", "wins", "coaching_summary",
             ],
+            "additionalProperties": False,
         },
     }
 
@@ -599,7 +607,8 @@ def score_transcript(
     """Score one transcript via Claude tool_use. Returns (report_dict, tokens_in, tokens_out).
 
     Uses Anthropic's structured-output pattern: defines a `submit_coaching`
-    tool with a strict JSON schema and forces Claude to call it. The
+    tool with a strict JSON schema and steers Claude to call it via the
+    rubric (forced tool_choice was removed in claude-sonnet-5-5). The
     response comes back as a parsed dict — no manual JSON parsing means
     no JSONDecodeError on malformed output.
 
@@ -627,23 +636,27 @@ def score_transcript(
         f"Transcript:\n{transcript}"
     )
 
+    # claude-sonnet-5-5 removed forced tool_choice ("tool"/"any" return a 400).
+    # The rubric + tool description steer the call instead, and strict: true
+    # on the tool keeps the input schema-valid. max_tokens has headroom for
+    # adaptive thinking, which counts against it.
     resp = client.messages.create(
         model=SCORING_MODEL,
-        max_tokens=2000,
+        max_tokens=8000,
         system=rubric,
         tools=[tool],
-        tool_choice={"type": "tool", "name": "submit_coaching"},
+        tool_choice={"type": "auto"},
         messages=[{"role": "user", "content": user_msg}],
     )
 
-    # Tool_use mode returns a tool_use block whose .input is the
-    # already-parsed-and-schema-validated dict.
+    # The tool_use block's .input is the already-parsed, schema-valid dict.
     for block in resp.content:
         if getattr(block, "type", None) == "tool_use":
             return block.input, resp.usage.input_tokens, resp.usage.output_tokens
 
-    # Should never happen with tool_choice forced — but defensive
-    raise RuntimeError("Claude returned no tool_use block")
+    raise RuntimeError(
+        f"Claude returned no tool_use block (stop_reason={resp.stop_reason})"
+    )
 
 
 def _persist_success(conn, call_id: int, audience: str,
@@ -786,8 +799,8 @@ def score_calls_batch(
                 # Don't let a logging failure crash the batch
                 pass
 
-    # Rough cost: Sonnet 4.5 is $3/M in, $15/M out. Whisper is $0.006/min.
-    sonnet_cost = (tokens_in * 3 / 1_000_000) + (tokens_out * 15 / 1_000_000)
+    # Rough cost: Sonnet 5.5 is $2/M in, $10/M out. Whisper is $0.006/min.
+    sonnet_cost = (tokens_in * 2 / 1_000_000) + (tokens_out * 10 / 1_000_000)
     whisper_cost = whisper_minutes * 0.006
     total_cost = sonnet_cost + whisper_cost
 

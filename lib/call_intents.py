@@ -28,8 +28,10 @@ from typing import Optional
 import anthropic
 
 
-_MODEL = "claude-sonnet-4-5"
-_MAX_TOKENS = 200
+_MODEL = "claude-sonnet-5-5"
+# Adaptive thinking (on by default for this model) counts against max_tokens,
+# so the cap needs headroom beyond the ~40-token JSON answer.
+_MAX_TOKENS = 2000
 
 
 INTENTS = [

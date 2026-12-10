@@ -255,7 +255,7 @@ def _extract_equipment(text: str | None) -> str | None:
 
 # Sonnet is plenty capable for this task and ~5× cheaper than Opus.
 # Override with CALL_OPENER_MODEL if you want to swap.
-_DEFAULT_MODEL = "claude-sonnet-4-5"
+_DEFAULT_MODEL = "claude-sonnet-5-5"
 
 
 _SYSTEM_PROMPT = """You write personalized call-opener lines for Fey, a CSR at Pure Comfort — HVAC and full-service plumbing, Chicago area.
