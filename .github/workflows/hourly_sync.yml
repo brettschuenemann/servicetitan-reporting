@@ -44,4 +44,7 @@ jobs:
           ST_CLIENT_SECRET: ${{ secrets.ST_CLIENT_SECRET }}
           ST_ENVIRONMENT: ${{ secrets.ST_ENVIRONMENT }}
           DATABASE_URL: ${{ secrets.DATABASE_URL }}
+          # Needed by the call-openers step; without it CI syncs silently
+          # skip opener generation (they only ever worked in local runs).
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
         run: python scripts/run_sync.py
