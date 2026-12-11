@@ -95,6 +95,7 @@ NAV_GROUPS: list[tuple[str, list[tuple[str, str, str]]]] = [
     ]),
     ("Daily workflow", [
         ("pages/13_Call_List.py",        "Call list",         "📞"),
+        ("pages/21_Membership_Calls.py", "Membership calls",  "🔁"),
         ("pages/20_Estimate_Pipeline.py","Estimate pipeline", "📋"),
         ("pages/16_Texts.py",            "Texts",             "💬"),
         ("pages/18_SMS_Admin.py",        "SMS admin",         "📤"),
