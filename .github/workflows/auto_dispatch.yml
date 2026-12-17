@@ -1,0 +1,48 @@
+name: Auto-dispatch technicians
+
+# Assigns technicians to unassigned booked appointments (Voice Agent /
+# booking engine) every 15 minutes. HVAC Service -> Peter/Hunter,
+# Plumbing -> Jake, least-loaded first. Jobs it can't place get an
+# email alert instead. Decisions land in auto_dispatch_log in Neon.
+
+on:
+  schedule:
+    - cron: '*/15 * * * *'
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: 'Dry run — print decisions, assign nothing.'
+        required: false
+        default: false
+        type: boolean
+
+concurrency:
+  group: auto-dispatch
+  cancel-in-progress: false
+
+jobs:
+  dispatch:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: 'pip'
+      - run: pip install -r requirements.txt
+      - name: Auto-dispatch
+        env:
+          ST_APP_KEY: ${{ secrets.ST_APP_KEY }}
+          ST_TENANT_ID: ${{ secrets.ST_TENANT_ID }}
+          ST_CLIENT_ID: ${{ secrets.ST_CLIENT_ID }}
+          ST_CLIENT_SECRET: ${{ secrets.ST_CLIENT_SECRET }}
+          ST_ENVIRONMENT: ${{ secrets.ST_ENVIRONMENT }}
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+          EMAIL_TO: ${{ secrets.EMAIL_TO }}
+          EMAIL_FROM: ${{ secrets.EMAIL_FROM }}
+          RESEND_API_KEY: ${{ secrets.RESEND_API_KEY }}
+          SMTP_USER: ${{ secrets.SMTP_USER }}
+          SMTP_PASSWORD: ${{ secrets.SMTP_PASSWORD }}
+          AUTO_DISPATCH_DRY_RUN: ${{ inputs.dry_run && '1' || '0' }}
+        run: python scripts/auto_dispatch.py
