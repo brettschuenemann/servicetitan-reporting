@@ -13,8 +13,11 @@ assigns them:
      owner-scheduled; they get flagged in the alert email instead.)
   3. A tech is eligible when a shift covers the appointment's scheduled
      block and no other appointment of theirs overlaps it.
-  4. Pick the least-loaded eligible tech that day; assign via the
-     dispatch API; log every decision to auto_dispatch_log in Neon.
+  4. Pick the winner: lightest same-day load (bucketed to whole hours),
+     then closest to their other jobs that day (haversine on the
+     location coordinates ServiceTitan stores; zip-prefix tiers when
+     coordinates are missing). Assign via the dispatch API; log every
+     decision to auto_dispatch_log in Neon.
   5. If nobody is free (or the BU has no bench), leave it unassigned and
      email EMAIL_TO so a human can resolve it.
 
@@ -37,6 +40,7 @@ import os
 import sys
 from collections import defaultdict
 from datetime import datetime, timedelta, timezone
+from math import asin, cos, radians, sin, sqrt
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -64,6 +68,14 @@ MANUAL_BUS = {1819, 1821, 1817}
 ACTIVE_APPT_STATUSES = {"Scheduled"}
 BUSY_APPT_STATUSES = {"Scheduled", "Dispatched", "Enroute", "Working", "InProgress", "Hold"}
 DEFAULT_BLOCK_HOURS = 2  # fallback duration for zero-length appointments
+NEUTRAL_KM = 25.0  # proximity when a tech has no same-day jobs / no location data
+
+
+def haversine_km(a: tuple[float, float], b: tuple[float, float]) -> float:
+    la1, lo1, la2, lo2 = map(radians, (a[0], a[1], b[0], b[1]))
+    return 12742.0 * asin(sqrt(
+        sin((la2 - la1) / 2) ** 2 + cos(la1) * cos(la2) * sin((lo2 - lo1) / 2) ** 2
+    ))
 
 
 def parse_ts(s: str | None) -> datetime | None:
@@ -155,9 +167,10 @@ def main() -> int:
         print(f"{len(appts)} appointments in horizon, none unassigned; done")
         return 0
 
-    # jobs for candidates (business unit lookup)
+    # jobs for the whole horizon (candidates need the business unit;
+    # assigned jobs feed the proximity tie-break)
     jobs: dict[int, dict] = {}
-    job_ids = sorted({a.get("jobId") for a in candidates if a.get("jobId")})
+    job_ids = sorted({a.get("jobId") for a in appts if a.get("jobId")})
     for chunk in chunked(job_ids, 50):
         resp = client._request(
             f"/jpm/v2/tenant/{t}/jobs",
@@ -165,6 +178,53 @@ def main() -> int:
         )
         for j in resp.get("data", []):
             jobs[j["id"]] = j
+
+    # locations -> (lat, lon, zip) for every job in horizon
+    loc_ids = sorted({j.get("locationId") for j in jobs.values() if j.get("locationId")})
+    loc_data: dict[int, tuple] = {}
+    for chunk in chunked(loc_ids, 50):
+        resp = client._request(
+            f"/crm/v2/tenant/{t}/locations",
+            {"ids": ",".join(str(i) for i in chunk), "pageSize": 100},
+        )
+        for loc in resp.get("data", []):
+            addr = loc.get("address") or {}
+            loc_data[loc["id"]] = (addr.get("latitude"), addr.get("longitude"), addr.get("zip"))
+
+    def job_point(job_id) -> tuple | None:
+        j = jobs.get(job_id)
+        return loc_data.get(j.get("locationId")) if j else None
+
+    # which jobs each bench tech already has, per local day
+    tech_day_jobs: dict[int, dict] = defaultdict(lambda: defaultdict(list))
+    for a in appts:
+        blk = block(a)
+        if blk is None or not a.get("jobId"):
+            continue
+        for tid in assigned_techs.get(a["id"], []):
+            tech_day_jobs[tid][blk[0].date()].append(a["jobId"])
+
+    def proximity_km(cand_job_id, tid, day) -> float:
+        """Distance from the candidate job to the nearest of the tech's
+        same-day jobs. Haversine when both sides have coordinates,
+        zip-prefix tiers otherwise, NEUTRAL_KM when there's nothing
+        to compare."""
+        cand = job_point(cand_job_id)
+        if not cand:
+            return NEUTRAL_KM
+        best = NEUTRAL_KM
+        for jid in tech_day_jobs.get(tid, {}).get(day, []):
+            p = job_point(jid)
+            if not p:
+                continue
+            if None not in (cand[0], cand[1], p[0], p[1]):
+                d = haversine_km((cand[0], cand[1]), (p[0], p[1]))
+            elif cand[2] and p[2]:
+                d = 0.0 if cand[2] == p[2] else (8.0 if cand[2][:3] == p[2][:3] else NEUTRAL_KM)
+            else:
+                continue
+            best = min(best, d)
+        return best
 
     # --- 4) shifts for bench techs --------------------------------------
     bench_ids = {tid for bench in BENCH.values() for tid, _ in bench}
@@ -206,31 +266,33 @@ def main() -> int:
             decisions.append(dict(appt=a, job=job, decision="manual_bu", tech=None))
             continue
 
+        day = blk[0].date()
         eligible = []
-        for tid, name in BENCH[bu]:
+        for order, (tid, name) in enumerate(BENCH[bu]):
             covered = any(s[0] <= blk[0] and blk[1] <= s[1] for s in shifts.get(tid, []))
             if not covered:
                 continue
             if any(overlaps(blk, b) for b in busy.get(tid, [])):
                 continue
-            day = blk[0].date()
-            load = sum(
-                (min(b[1], blk[1].replace(hour=23, minute=59)) - b[0]).total_seconds()
+            load_hours = round(sum(
+                (b[1] - b[0]).total_seconds()
                 for b in busy.get(tid, [])
                 if b[0].date() == day
-            )
-            eligible.append((load, tid, name))
+            ) / 3600)
+            prox = proximity_km(a.get("jobId"), tid, day)
+            eligible.append((load_hours, prox, order, tid, name))
 
         if not eligible:
             problems.append(f"{label}: no bench tech free — left unassigned")
             decisions.append(dict(appt=a, job=job, decision="no_tech_free", tech=None))
             continue
 
-        eligible.sort(key=lambda x: x[0])
-        _, tid, name = eligible[0]
+        eligible.sort()
+        _, prox, _, tid, name = eligible[0]
+        why = f"load {eligible[0][0]}h, {prox:.0f}km from their day" if len(eligible) > 1 else "only tech free"
 
         if DRY_RUN:
-            print(f"DRY RUN: would assign {name} -> {label}")
+            print(f"DRY RUN: would assign {name} ({why}) -> {label}")
             decisions.append(dict(appt=a, job=job, decision="dry_run_assign", tech=(tid, name)))
         else:
             r = requests.post(
@@ -241,9 +303,12 @@ def main() -> int:
                 timeout=30,
             )
             if r.status_code in (200, 204):
-                print(f"assigned {name} -> {label}")
+                print(f"assigned {name} ({why}) -> {label}")
                 decisions.append(dict(appt=a, job=job, decision="assigned", tech=(tid, name)))
-                busy[tid].append(blk)  # count it for subsequent candidates
+                # count it for subsequent candidates in this run
+                busy[tid].append(blk)
+                if a.get("jobId"):
+                    tech_day_jobs[tid][day].append(a["jobId"])
             else:
                 problems.append(f"{label}: assign API {r.status_code}: {r.text[:200]}")
                 decisions.append(dict(appt=a, job=job, decision="assign_failed", tech=(tid, name)))
