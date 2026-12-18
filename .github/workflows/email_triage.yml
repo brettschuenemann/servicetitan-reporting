@@ -1,0 +1,46 @@
+name: Inbox triage
+
+on:
+  schedule:
+    # Hourly during waking hours, Chicago time (13:00–01:00 UTC ≈ 7am–7pm CT)
+    - cron: "25 13-23 * * *"
+    - cron: "25 0-1 * * *"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Preview only (no DB writes, no digest email)"
+        type: boolean
+        default: false
+
+concurrency:
+  group: email-triage
+  cancel-in-progress: false
+
+jobs:
+  triage:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+
+      - run: pip install -r requirements.txt
+
+      - name: Triage inbox
+        env:
+          IMAP_USER: ${{ secrets.IMAP_USER }}
+          IMAP_PASSWORD: ${{ secrets.IMAP_PASSWORD }}
+          TRIAGE_EMAIL_TO: ${{ secrets.TRIAGE_EMAIL_TO }}
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+          EMAIL_TO: ${{ secrets.EMAIL_TO }}
+          EMAIL_FROM: ${{ secrets.EMAIL_FROM }}
+          RESEND_API_KEY: ${{ secrets.RESEND_API_KEY }}
+          SMTP_USER: ${{ secrets.SMTP_USER }}
+          SMTP_PASSWORD: ${{ secrets.SMTP_PASSWORD }}
+          TRIAGE_DRY_RUN: ${{ inputs.dry_run && '1' || '0' }}
+        run: python scripts/email_triage.py
